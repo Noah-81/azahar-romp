@@ -1,0 +1,77 @@
+Adapted from https://github.com/souldewapp/souldew/blob/main/native/azahar-patch/souldew-memory.patch (GPL-3.0).
+
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index 54df4dc..9d4211b 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -760,3 +760,60 @@ size_t retro_get_memory_size(unsigned id) {
+ void retro_cheat_reset() {}
+ 
+ void retro_cheat_set(unsigned index, bool enabled, const char* code) {}
++
++// Based on souldewapp/souldew's GPL-3.0 souldew-memory.patch.
++// Call these exports on the emulation thread, between retro_run calls.
++static const Kernel::Process* GetRompGameProcess(Core::System& system) {
++    if (!system.IsPoweredOn() || !emu_instance || !emu_instance->game_loaded)
++        return nullptr;
++
++    u64 title_id{};
++    if (system.GetAppLoader().ReadProgramId(title_id) != Loader::ResultStatus::Success || !title_id)
++        return nullptr;
++
++    // The scheduler's current process may be a system applet.
++    for (const auto& process : system.Kernel().GetProcessList()) {
++        if (process->status == Kernel::ProcessStatus::Running && process->codeset &&
++            process->codeset->program_id == title_id)
++            return process.get();
++    }
++    return nullptr;
++}
++
++extern "C" {
++
++RETRO_API bool romp_read_memory(uint32_t address, void* out, uint32_t size) {
++    if (!out || size == 0 || size > 65536)
++        return false;
++
++    const uint64_t end = static_cast<uint64_t>(address) + size;
++    const auto inside = [address, end](VAddr begin, VAddr limit) {
++        return address >= begin && end <= limit;
++    };
++    if (!inside(Memory::HEAP_VADDR, Memory::HEAP_VADDR_END) &&
++        !inside(Memory::LINEAR_HEAP_VADDR, Memory::LINEAR_HEAP_VADDR_END) &&
++        !inside(Memory::NEW_LINEAR_HEAP_VADDR, Memory::NEW_LINEAR_HEAP_VADDR_END))
++        return false;
++
++    auto& system = Core::System::GetInstance();
++    const auto* process = GetRompGameProcess(system);
++    if (!process)
++        return false;
++
++    auto& memory = system.Memory();
++    // Validate the full span before touching the destination.
++    for (VAddr page = address & ~Memory::CITRA_PAGE_MASK; page < end;
++         page += Memory::CITRA_PAGE_SIZE) {
++        if (!memory.IsValidVirtualAddress(*process, page))
++            return false;
++    }
++    memory.ReadBlock(*process, address, out, size);
++    return true;
++}
++
++RETRO_API uint64_t romp_title_id(void) {
++    const auto* process = GetRompGameProcess(Core::System::GetInstance());
++    return process ? process->codeset->program_id : 0;
++}
++
++} // extern "C"
+diff --git a/src/citra_libretro/libretro.osx.def b/src/citra_libretro/libretro.osx.def
+index 53a556a..d93acca 100644
+--- a/src/citra_libretro/libretro.osx.def
++++ b/src/citra_libretro/libretro.osx.def
+@@ -25,3 +25,5 @@ _retro_unload_game
+ _retro_get_region
+ _retro_get_memory_data
+ _retro_get_memory_size
++_romp_read_memory
++_romp_title_id

@@ -1,0 +1,112 @@
+name: Build and release Azahar for RomP
+
+on:
+  push:
+    tags: ['v2127.1-romp*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }} x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: Linux
+            ext: so
+          - os: Windows
+            ext: dll
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Fetch and patch Azahar
+        run: ./build.sh --prepare
+
+      - name: Compile on Ubuntu 22.04
+        if: matrix.os == 'Linux'
+        run: |
+          docker build --tag azahar-romp:jammy - < Containerfile
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            --env JOBS=4 --volume "$PWD:/work" azahar-romp:jammy /work/build.sh --linux
+
+      - name: Cross-compile with MXE
+        if: matrix.os == 'Windows'
+        env:
+          MXE_IMAGE: reallibretroretroarch/libretro-build-mxe-win-cross-cores:mingw12@sha256:eadf31dfb43535fc5c045b4eb92b131d0fc5b67bbb8ed9d0ff5d46507bded9c4
+        run: |
+          docker run --rm --user root --volume "$PWD:/work" --workdir /work "$MXE_IMAGE" bash -lc '
+            set -e
+            git config --global --add safe.directory /work/.build/source
+            x86_64-w64-mingw32.static-cmake -S .build/source -B .build/windows -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DENABLE_LIBRETRO=ON -DENABLE_LTO=OFF -DENABLE_TESTS=OFF
+            time x86_64-w64-mingw32.static-cmake --build .build/windows --target citra_libretro --parallel 4
+            x86_64-w64-mingw32.static-strip --strip-unneeded -o .build/azahar_libretro.dll \
+              .build/windows/bin/Release/azahar_libretro.dll
+          '
+
+      - name: Verify architecture and exports, then package
+        env:
+          EXT: ${{ matrix.ext }}
+          LC_ALL: C
+        run: |
+          core=".build/azahar_libretro.$EXT"
+          expected=.build/expected-exports
+          actual=.build/actual-exports
+          sed -n 's/^_\(\(retro\|romp\)_.*\)$/\1/p' .build/source/src/citra_libretro/libretro.osx.def |
+            sort > "$expected"
+          test "$(wc -l < "$expected")" -eq 27
+          if [[ $EXT == so ]]; then
+            objdump -f "$core" > .build/format
+            grep -F 'file format elf64-x86-64' .build/format
+            nm -D --defined-only "$core" | awk '$3 ~ /^(retro|romp)_/ {print $3}' | sort > "$actual"
+          else
+            objdump -f "$core" > .build/format
+            grep -F 'file format pei-x86-64' .build/format
+            objdump -p "$core" > .build/pe
+            awk '/^\[Ordinal\/Name Pointer\] Table/ {names=1; next}
+                 names && /^$/ {exit}
+                 names {print $NF}' .build/pe | sort > "$actual"
+            grep -F 'DLL Name:' .build/pe
+          fi
+          diff -u "$expected" "$actual"
+          cat "$actual"
+          zip -j "azahar_libretro.$EXT.zip" "$core"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: azahar-${{ matrix.ext }}
+          path: azahar_libretro.${{ matrix.ext }}.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish tagged release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: azahar-*
+          merge-multiple: true
+
+      - name: Publish both verified cores
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum azahar_libretro.so.zip azahar_libretro.dll.zip > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Azahar $GITHUB_REF_NAME for RomP" \
+            --notes "Linux and Windows x86_64 libretro cores. Build and corresponding source instructions are in the README at this tag." \
+            azahar_libretro.so.zip azahar_libretro.dll.zip SHA256SUMS
