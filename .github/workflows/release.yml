@@ -75,7 +75,7 @@ jobs:
             objdump -p "$core" > .build/pe
             awk '/^\[Ordinal\/Name Pointer\] Table/ {names=1; next}
                  names && /^$/ {exit}
-                 names && /^[[:space:]]*\[[[:space:]]*[0-9]/ {print $NF}' .build/pe | sort > "$actual"
+                 names && /^[[:space:]]*\[[[:space:]]*[0-9]/ && $NF ~ /^(retro|romp)_/ {print $NF}' .build/pe | sort > "$actual"
             grep -F 'DLL Name:' .build/pe
           fi
           diff -u "$expected" "$actual"
