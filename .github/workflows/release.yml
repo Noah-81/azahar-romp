@@ -106,7 +106,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum azahar_libretro.so.zip azahar_libretro.dll.zip > SHA256SUMS
+          # RomP checks each core download against <asset>.sha256 published next to it
+          for f in azahar_libretro.so.zip azahar_libretro.dll.zip; do sha256sum "$f" > "$f.sha256"; done
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Azahar $GITHUB_REF_NAME for RomP" \
             --notes "Linux and Windows x86_64 libretro cores. Build and corresponding source instructions are in the README at this tag." \
-            azahar_libretro.so.zip azahar_libretro.dll.zip SHA256SUMS
+            azahar_libretro.so.zip azahar_libretro.dll.zip SHA256SUMS \
+            azahar_libretro.so.zip.sha256 azahar_libretro.dll.zip.sha256
